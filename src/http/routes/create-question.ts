@@ -1,7 +1,9 @@
+import { and, eq, sql } from 'drizzle-orm'
 import type { FastifyPluginCallbackZod } from 'fastify-type-provider-zod'
 import { z } from 'zod/v4'
 import { db } from '../../db/connection.ts'
 import { schema } from '../../db/schema/index.ts'
+import { generateAnswer, generateEmbedding } from '../../services/gemini.ts'
 
 export const createQuestionRoute: FastifyPluginCallbackZod = (app) => {
   app.post(
@@ -20,9 +22,39 @@ export const createQuestionRoute: FastifyPluginCallbackZod = (app) => {
       const { question } = request.body
       const { roomId } = request.params
 
+      const embeddings = await generateEmbedding(question)
+
+      const embeddingsAsString = `[${embeddings.join(',')}]`
+
+      const chuncks = await db
+        .select({
+          id: schema.audioChuncks.id,
+          transcription: schema.audioChuncks.transcription,
+          similarity: sql<number>`1 - (${schema.audioChuncks.embeddings} <=> ${embeddingsAsString}::vector)`,
+        })
+        .from(schema.audioChuncks)
+        .where(
+          and(
+            eq(schema.audioChuncks.roomId, roomId),
+            sql`1 - (${schema.audioChuncks.embeddings} <=> ${embeddingsAsString}::vector) > 0.7`
+          )
+        )
+        .orderBy(
+          sql`${schema.audioChuncks.embeddings} <=> ${embeddingsAsString}::vector`
+        )
+        .limit(3)
+
+      let answer: string | null = null
+
+      if (chuncks.length > 0) {
+        const transcriptions = chuncks.map((chunck) => chunck.transcription)
+
+        answer = await generateAnswer(question, transcriptions)
+      }
+
       const result = await db
         .insert(schema.questions)
-        .values({ roomId, question })
+        .values({ roomId, question, answer })
         .returning()
 
       const insertedQuestion = result[0]
@@ -31,7 +63,10 @@ export const createQuestionRoute: FastifyPluginCallbackZod = (app) => {
         throw new Error('Failed to create new room')
       }
 
-      return reply.status(201).send({ questionId: insertedQuestion.id })
+      return reply.status(201).send({
+        questionId: insertedQuestion.id,
+        answer,
+      })
     }
   )
 }
